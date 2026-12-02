@@ -1,7 +1,6 @@
 const express = require("express");
 
 const controller = require("../controllers/invoice");
-const webOnly = require("../middleware/web-only");
 
 const router = express.Router();
 
@@ -11,7 +10,7 @@ router.get(
   controller.getInvoiceDetailsByTransactionCode
 );
 
-router.put("/v1/update-invoice-temp", webOnly("ok"), controller.updateInvoiceTemp);
+router.put("/v1/update-invoice-temp", controller.updateInvoiceTemp);
 
 // * Pass mobile no as query parameter and user will get all the invoices
 router.get("/v1/invoices", controller.getInvoicesByMobileNo);

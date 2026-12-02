@@ -3,7 +3,6 @@ const express = require("express");
 const itemCodesController = require("../controllers/tblItemCodes1S1Br");
 const itemCodesValidators = require("../validators/tblItemCodes1S1Br");
 const isAuth = require("../middleware/is-auth");
-const webOnly = require("../middleware/web-only");
 const { uploadSingle } = require("multermate");
 
 const PATH = "uploads/itemCodes";
@@ -62,9 +61,9 @@ router.delete("/v1/itemCode/:GTIN", isAuth, itemCodesController.deleteItemCode);
 
 router.get("/v1/searchByGTIN", itemCodesController.searchByPartialGTIN);
 
-router.get("/v2/searchByGTIN", webOnly("item"), itemCodesController.searchByGTIN);
+router.get("/v2/searchByGTIN", itemCodesController.searchByGTIN);
 
-router.get("/v1/findByItemCode", webOnly("item"), itemCodesController.findByItemCode);
+router.get("/v1/findByItemCode", itemCodesController.findByItemCode);
 
 
 router.get(

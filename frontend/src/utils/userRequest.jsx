@@ -27,9 +27,6 @@ const newRequest = axios.create({
     // withCredentials: true,
     headers: {
         "Content-Type": "application/json",
-        // Identifies the web client to the backend. Endpoints shared with the
-        // legacy mobile app serve real data only when this header is present.
-        "X-Client": "web",
     }
 });
 
