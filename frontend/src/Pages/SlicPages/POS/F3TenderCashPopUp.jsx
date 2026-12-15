@@ -158,6 +158,24 @@ const F3TenderCashPopUp = ({
     setChangeAmount(calculatedChange > 0 ? calculatedChange : 0);
   }, [cashAmount, grossAmount]);
 
+  // Rule for every flow below: once the ERP has created a document, it must also be saved in
+  // POS history, even if a later step (the other half of an exchange, or the bank receipt)
+  // fails. Otherwise the sale exists in the ERP but not in the POS, and a later return cannot
+  // find it ("Invoice headers not found"). Failed steps are logged to tblErrorLogs.
+  const logErpStepFailure = async ({ inDoc, inSysId, srDoc, srSysId, transactionType }) => {
+    // createErrorLogs rejects empty strings, so only send the fields that have a value
+    const body = { transactionType };
+    if (inDoc) body.inDocumentNo = `${inDoc}`;
+    if (inSysId) body.inRefSysId = `${inSysId}`;
+    if (srDoc) body.srDocumentNo = `${srDoc}`;
+    if (srSysId) body.srRefSysId = `${srSysId}`;
+    try {
+      await newRequest.post("/invoice/v1/createErrorLogs", body);
+    } catch (error) {
+      console.error("Error in createErrorLogs API:", error);
+    }
+  };
+
   const handleSubmitDirectSalesInvoice = async () => {
     setLoading(true);
 
@@ -284,17 +302,22 @@ const F3TenderCashPopUp = ({
           const bankDocumentNo = bankRes?.data?.message?.["Document No"];
           const bankheadSysId = bankRes?.data?.message?.["Document No"];
 
-          // If bankDocumentNo is missing, show an error and stop
           if (!bankDocumentNo) {
+            // The invoice already exists in the ERP: save it in POS history without a bank
+            // receipt (same as when the BRV call throws) instead of stopping here.
             showApiError(bankRes, {
-              title: "Bank Receipt (BRV) API did not return a Document No",
+              title: "Bank Receipt (BRV) API did not return a Document No — invoice saved without a bank receipt",
             });
-            setLoading(false);
-            return;
+            insertInvoiceRecord(documentNo, headSysId, "");
+            await logErpStepFailure({
+              inDoc: documentNo,
+              inSysId: headSysId,
+              transactionType: "DIRECT SALES INVOICE",
+            });
+          } else {
+            // Call insertInvoiceRecord with bankheadSysId if API is successful
+            insertInvoiceRecord(documentNo, headSysId, bankheadSysId);
           }
-
-          // Call insertInvoiceRecord with bankheadSysId if API is successful
-          insertInvoiceRecord(documentNo, headSysId, bankheadSysId);
         } catch (error) {
           console.error("Error in Bank API:", error);
           showApiError(error, {
@@ -537,13 +560,19 @@ const F3TenderCashPopUp = ({
         await handleArchiveInvoice();
 
         // Step 2: Call the Sales Return API (EXSR)
-        const exsrRes = await ErpTeamRequest.post(
-          "/slicuat05api/v1/postData",
-          salesReturnBody,
-          {
-            headers: { Authorization: `Bearer ${token}` },
-          }
-        );
+        let exsrRes;
+        let exsrError = null;
+        try {
+          exsrRes = await ErpTeamRequest.post(
+            "/slicuat05api/v1/postData",
+            salesReturnBody,
+            {
+              headers: { Authorization: `Bearer ${token}` },
+            }
+          );
+        } catch (error) {
+          exsrError = error;
+        }
         console.log("Sales Return Response (EXSR):", exsrRes?.data);
 
         const exsrDocumentNo = exsrRes?.data?.message?.["Document No"];
@@ -551,8 +580,15 @@ const F3TenderCashPopUp = ({
         const exsrTransactionCode = exsrRes?.data?.message?.["Transaction Code"];
 
         if (!exsrDocumentNo || !exsrHeadSysId) {
-          showApiError(exsrRes, {
-            title: "Sales Return API did not return a Document No or SysID",
+          // The exchange invoice (EXIN) already exists in the ERP: keep it in POS history
+          insertInvoiceRecord(exinDocumentNo, exinHeadSysId, "", exinTransactionCode);
+          await logErpStepFailure({
+            inDoc: exinDocumentNo,
+            inSysId: exinHeadSysId,
+            transactionType: "EXCHANGE - SALES RETURN FAILED",
+          });
+          showApiError(exsrError || exsrRes, {
+            title: "Sales Return (EXSR) failed — the exchange invoice (EXIN) was saved",
           });
           setLoading(false);
           return;
@@ -628,11 +664,19 @@ const F3TenderCashPopUp = ({
             bankHeadSysId = bankRes?.data?.message?.["Document No"];
 
             if (!bankDocumentNo) {
+              // EXIN and EXSR already exist in the ERP: continue without a bank receipt
+              // (same as when the BRV call throws) so both are saved in POS history.
               showApiError(bankRes, {
-                title: "Bank Receipt (BRV) API did not return a Document No",
+                title: "Bank Receipt (BRV) API did not return a Document No — continuing without a bank receipt",
               });
-              setLoading(false);
-              return;
+              await logErpStepFailure({
+                inDoc: exinDocumentNo,
+                inSysId: exinHeadSysId,
+                srDoc: exsrDocumentNo,
+                srSysId: exsrHeadSysId,
+                transactionType: "EXCHANGE",
+              });
+              bankHeadSysId = "";
             }
           } catch (error) {
             // Handle the API error gracefully
@@ -752,26 +796,36 @@ const F3TenderCashPopUp = ({
             LANG: "ENG",
           };
 
-          const bankRes = await ErpTeamRequest.post(
-            "/slicuat05api/v1/postData",
-            bankReceiptDI,
-            {
-              headers: { Authorization: `Bearer ${token}` },
-            }
-          );
+          let bankRes;
+          let bankError = null;
+          try {
+            bankRes = await ErpTeamRequest.post(
+              "/slicuat05api/v1/postData",
+              bankReceiptDI,
+              {
+                headers: { Authorization: `Bearer ${token}` },
+              }
+            );
+          } catch (error) {
+            bankError = error;
+          }
 
           console.log(
             "Bank Receipt processed for Direct Sales Return Debit/Credit"
           );
           const bankDocumentNo = bankRes?.data?.message?.["Document No"];
-          bankHeadSysId = bankRes?.data?.message?.["Document No"];
+          bankHeadSysId = bankDocumentNo || "";
 
           if (!bankDocumentNo) {
-            showApiError(bankRes, {
-              title: "Bank Receipt (BRV) API did not return a Document No",
+            // The document already exists in the ERP: save it without a bank receipt
+            showApiError(bankError || bankRes, {
+              title: "Bank Receipt (BRV) failed — saved without a bank receipt",
             });
-            setLoading(false);
-            return;
+            await logErpStepFailure({
+              srDoc: documentNo,
+              srSysId: headSysId,
+              transactionType: "DIRECT SALES RETURN",
+            });
           }
         } else {
           if (SALES_RETURN_CODES.includes(selectTransactionCode)) {
@@ -923,13 +977,19 @@ const F3TenderCashPopUp = ({
         );
 
         // Step 2: Call the Sales Return API (EXSR)
-        const exsrRes = await ErpTeamRequest.post(
-          "/slicuat05api/v1/postData",
-          salesReturnBody,
-          {
-            headers: { Authorization: `Bearer ${token}` },
-          }
-        );
+        let exsrRes;
+        let exsrError = null;
+        try {
+          exsrRes = await ErpTeamRequest.post(
+            "/slicuat05api/v1/postData",
+            salesReturnBody,
+            {
+              headers: { Authorization: `Bearer ${token}` },
+            }
+          );
+        } catch (error) {
+          exsrError = error;
+        }
         console.log("Sales Return Response (EXSR):", exsrRes?.data);
 
         const exsrDocumentNo = exsrRes?.data?.message?.["Document No"];
@@ -937,8 +997,15 @@ const F3TenderCashPopUp = ({
         const exsrTransactionCode = exsrRes?.data?.message?.["Transaction Code"];
 
         if (!exsrDocumentNo || !exsrHeadSysId) {
-          showApiError(exsrRes, {
-            title: "Sales Return API did not return a Document No or SysID",
+          // The exchange invoice (EXIN) already exists in the ERP: keep it in POS history
+          insertInvoiceRecord(exinDocumentNo, exinHeadSysId, "", exinTransactionCode);
+          await logErpStepFailure({
+            inDoc: exinDocumentNo,
+            inSysId: exinHeadSysId,
+            transactionType: "EXCHANGE - SALES RETURN FAILED",
+          });
+          showApiError(exsrError || exsrRes, {
+            title: "Sales Return (EXSR) failed — the exchange invoice (EXIN) was saved",
           });
           setLoading(false);
           return;
@@ -1015,11 +1082,19 @@ const F3TenderCashPopUp = ({
             bankHeadSysId = bankApiResponse?.data?.message?.["Document No"];
 
             if (!bankDocumentNo) {
+              // EXIN and EXSR already exist in the ERP: continue without a bank receipt
+              // (same as when the BRV call throws) so both are saved in POS history.
               showApiError(bankApiResponse, {
-                title: "Bank Receipt (BRV) API did not return a Document No",
+                title: "Bank Receipt (BRV) API did not return a Document No — continuing without a bank receipt",
               });
-              setLoading(false);
-              return;
+              await logErpStepFailure({
+                inDoc: exinDocumentNo,
+                inSysId: exinHeadSysId,
+                srDoc: exsrDocumentNo,
+                srSysId: exsrHeadSysId,
+                transactionType: "DSALES EXCHANGE",
+              });
+              bankHeadSysId = "";
             }
           } catch (error) {
             // Handle the API error gracefully
@@ -1134,26 +1209,36 @@ const F3TenderCashPopUp = ({
             LANG: "ENG",
           };
 
-          const bankApiRes = await ErpTeamRequest.post(
-            "/slicuat05api/v1/postData",
-            bankReceiptDI,
-            {
-              headers: { Authorization: `Bearer ${token}` },
-            }
-          );
+          let bankApiRes;
+          let bankError = null;
+          try {
+            bankApiRes = await ErpTeamRequest.post(
+              "/slicuat05api/v1/postData",
+              bankReceiptDI,
+              {
+                headers: { Authorization: `Bearer ${token}` },
+              }
+            );
+          } catch (error) {
+            bankError = error;
+          }
 
           console.log(
             "Bank Receipt processed for Direct Sales Return Debit/Credit"
           );
           const bankDocumentNo = bankApiRes?.data?.message?.["Document No"];
-          bankHeadSysId = bankApiRes?.data?.message?.["Document No"];
+          bankHeadSysId = bankDocumentNo || "";
 
           if (!bankDocumentNo) {
-            showApiError(bankApiRes, {
-              title: "Bank Receipt (BRV) API did not return a Document No",
+            // The document already exists in the ERP: save it without a bank receipt
+            showApiError(bankError || bankApiRes, {
+              title: "Bank Receipt (BRV) failed — saved without a bank receipt",
             });
-            setLoading(false);
-            return;
+            await logErpStepFailure({
+              srDoc: documentNo,
+              srSysId: headSysId,
+              transactionType: "DSALES",
+            });
           }
         } else {
           if (SALES_RETURN_CODES.includes(transactionCode)) {
