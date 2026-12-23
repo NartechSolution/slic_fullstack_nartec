@@ -277,7 +277,7 @@ exports.updateRole = async (req, res, next) => {
 };
 
 exports.assignRoles = async (req, res, next) => {
-  const { userLoginID, roleNames } = req.body;
+  const { userLoginID, roleNames, replace } = req.body;
   try {
     // Validate the input
     const errors = validationResult(req);
@@ -289,11 +289,26 @@ exports.assignRoles = async (req, res, next) => {
       return next(error);
     }
 
+    if (!Array.isArray(roleNames)) {
+      const error = new CustomError("roleNames must be an array");
+      error.statusCode = 422;
+      throw error;
+    }
+
     const user = await User.getUserByLoginId(userLoginID);
     if (!user) {
       const error = new CustomError("User not found for specified login ID");
       error.statusCode = 404;
       throw error;
+    }
+
+    // replace=true: the list is the user's full set of roles, so roles
+    // left out of it are removed. Otherwise roles are only added.
+    if (replace === true) {
+      const result = await Role.syncRoles(userLoginID, roleNames);
+      return res
+        .status(200)
+        .json(response(200, true, "Roles updated successfully", result));
     }
 
     const assignedRoles = await Role.assignRoles(userLoginID, roleNames);

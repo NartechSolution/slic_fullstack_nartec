@@ -174,6 +174,41 @@ class Role {
     }
   }
 
+  // Make the user's roles exactly match roleNames: add missing ones and
+  // remove any assigned role that is no longer in the list.
+  static async syncRoles(userLoginID, roleNames = []) {
+    try {
+      const roles = await prisma.tblAppRoles.findMany({
+        where: { RoleName: { in: roleNames } },
+        select: { RoleID: true },
+      });
+      const targetIDs = roles.map((role) => role.RoleID);
+
+      const existingRoles = await prisma.tblUserRoles.findMany({
+        where: { UserLoginID: userLoginID },
+        select: { RoleID: true },
+      });
+      const existingIDs = existingRoles.map((userRole) => userRole.RoleID);
+
+      const toAdd = targetIDs.filter((id) => !existingIDs.includes(id));
+      const toRemove = existingIDs.filter((id) => !targetIDs.includes(id));
+
+      await prisma.$transaction([
+        prisma.tblUserRoles.deleteMany({
+          where: { UserLoginID: userLoginID, RoleID: { in: toRemove } },
+        }),
+        prisma.tblUserRoles.createMany({
+          data: toAdd.map((RoleID) => ({ UserLoginID: userLoginID, RoleID })),
+        }),
+      ]);
+
+      return { added: toAdd.length, removed: toRemove.length };
+    } catch (error) {
+      console.error("Error syncing roles for user:", error);
+      throw new Error("Error syncing roles for user");
+    }
+  }
+
   static async removeRoles(userLoginID, roleNames) {
     try {
       // Get all roles by their names
