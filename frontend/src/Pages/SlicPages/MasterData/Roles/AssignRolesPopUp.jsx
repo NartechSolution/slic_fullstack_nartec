@@ -78,7 +78,7 @@ const AssignRolesPopUp = ({ isVisible, setVisibility, refreshRolesData }) => {
 
   const handleSelectAllChange = (event) => {
     const isChecked = event.target.checked;
-    setSelectedRoles(isChecked ? availableRoles : []);
+    setSelectedRoles(isChecked ? rolesTypes : []);
     setSelectAll(isChecked);
   };
 
@@ -89,6 +89,9 @@ const AssignRolesPopUp = ({ isVisible, setVisibility, refreshRolesData }) => {
       const requestBody = {
         userLoginID: email,
         roleNames: selectedRoles.map((role) => role.RoleName),
+        // Save the selection as the user's full set of roles, so roles
+        // removed in the popup are removed from the user too.
+        replace: true,
       };
 
       const response = await newRequest.post('roles/v1/assign-roles', requestBody, {
