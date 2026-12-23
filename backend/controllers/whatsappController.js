@@ -4,7 +4,7 @@ const {
   DisconnectReason,
   makeCacheableSignalKeyStore,
   Browsers,
-  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
 } = require("@whiskeysockets/baileys");
 const fs = require("fs");
 const path = require("path");
@@ -37,6 +37,25 @@ function ensureAuthFolder() {
 }
 
 // Clean up auth folder
+// WhatsApp rejects outdated client versions with status 405. fetchLatestBaileysVersion()
+// reads src/Defaults/index.ts from the Baileys GitHub repo, which moved when the repo became
+// a monorepo (5 Dec 2026), so it always fell back to the old version built into this package.
+// Use the live WhatsApp Web revision instead, with a recent pinned version as fallback.
+const FALLBACK_WA_VERSION = [2, 3000, 1057597896]; // WhatsApp Web revision on 6 Dec 2026
+
+async function resolveWhatsAppVersion() {
+  try {
+    const result = await fetchLatestWaWebVersion();
+    if (result?.isLatest && Array.isArray(result.version)) {
+      return { version: result.version, isLatest: true };
+    }
+    console.warn("Could not read the live WhatsApp Web version, using fallback:", result?.error?.message || "unknown reason");
+  } catch (error) {
+    console.warn("Could not read the live WhatsApp Web version, using fallback:", error.message);
+  }
+  return { version: FALLBACK_WA_VERSION, isLatest: false };
+}
+
 function cleanupAuthFolder() {
   if (fs.existsSync(AUTH_FOLDER)) {
     try {
@@ -107,7 +126,7 @@ async function initializeConnection(forceNew = false) {
     ensureAuthFolder();
 
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_FOLDER);
-    const { version, isLatest } = await fetchLatestBaileysVersion();
+    const { version, isLatest } = await resolveWhatsAppVersion();
 
     console.log(`Creating WhatsApp socket... (Version: ${version.join(".")}, isLatest: ${isLatest})`);
 
@@ -251,6 +270,15 @@ async function initializeConnection(forceNew = false) {
               initializationInProgress = false;
               resolve({ status: "disconnected", needsQR: true });
             }
+          } else if (statusCode === 405) {
+            // WhatsApp rejected the connection itself (e.g. outdated client version).
+            // The saved session is still valid, so do NOT delete it.
+            console.log("WhatsApp rejected the connection (405) - keeping the saved session");
+            if (!resolved) {
+              resolved = true;
+              initializationInProgress = false;
+              resolve({ status: "rejected" });
+            }
           } else {
             // Unknown error
             if (!resolved) {
@@ -374,6 +402,13 @@ exports.checkSession = async (req, res) => {
           status: "qr_required",
           message: "Please scan the QR code.",
           qrCode: result.qrCode,
+        });
+      } else if (result.status === "rejected") {
+        await quickDisconnect();
+        res.json({
+          status: "error",
+          message: "WhatsApp rejected the connection (405). Please try again later.",
+          needsRetry: true,
         });
       } else if (result.needsQR) {
         // Need fresh QR
